@@ -52,11 +52,28 @@ function memoryRegistry(): ConnectionRegistryStore & { records: Map<string, Conn
     async register(record) {
       records.set(record.connectionId, record);
     },
+    async tryRegister(record, limits) {
+      const all = [...records.values()];
+      if (all.length >= limits.maxConnections) {
+        return "limit_exceeded";
+      }
+      if (all.filter((r) => r.playerId === record.playerId).length >= limits.maxConnectionsPerUser) {
+        return "limit_exceeded";
+      }
+      if (all.filter((r) => r.sourceIp === record.sourceIp).length >= limits.maxConnectionsPerIp) {
+        return "limit_exceeded";
+      }
+      records.set(record.connectionId, record);
+      return "registered";
+    },
     async get(id) {
       return records.get(id) ?? null;
     },
     async unregister(id) {
       const record = records.get(id) ?? null;
+      if (!record) {
+        return null;
+      }
       records.delete(id);
       rooms.delete(id);
       return record;
@@ -344,6 +361,20 @@ describe("realtime Lambda core ($default / $disconnect)", () => {
     await t.core.dispatch(disconnect);
     expect(t.presenceCounts.get(7)).toBe(0);
   });
+
+  it("treats ready delivery retries as idempotent when the socket is already gone", async () => {
+    const t = setup();
+    await t.connect("c1", 7);
+    await t.core.dispatch({
+      requestContext: { routeKey: "$disconnect", eventType: "DISCONNECT", connectionId: "c1" },
+    });
+    const ready = await t.core.handleReady({
+      kind: READY_EVENT_KIND,
+      connection_id: "c1",
+    });
+    expect(ready).toEqual({ status: "unknown_connection" });
+    expect(t.presenceCounts.get(7)).toBe(0);
+  });
 });
 
 describe("realtime Lambda core (notification fan-out)", () => {
@@ -365,7 +396,7 @@ describe("realtime Lambda core (notification fan-out)", () => {
       sent_at: new Date().toISOString(),
       target_user_id: 7,
       target_room_id: null,
-      payload: { invitation_id: invitation },
+      payload: { invitation_id: invitation, status: "declined" },
     });
     expect(result).toEqual({ accepted: true, delivered: 1, gone: 0 });
     expect(t.sent).toEqual([
@@ -376,7 +407,7 @@ describe("realtime Lambda core (notification fan-out)", () => {
           type: "pvp.invitation.changed",
           event_id: "e1",
           sent_at: expect.any(String) as string,
-          payload: { invitation_id: invitation },
+          payload: { invitation_id: invitation, status: "declined" },
         },
       },
     ]);

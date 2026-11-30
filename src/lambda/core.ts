@@ -209,17 +209,6 @@ export function createRealtimeLambdaCore(deps: RealtimeLambdaDeps): RealtimeLamb
       return reject(503, ErrorCode.REDIS_UNAVAILABLE);
     }
 
-    try {
-      if ((await deps.registry.countActive({ kind: "all" })) >= s.maxConnections) {
-        return reject(429, ErrorCode.CONNECTION_LIMIT);
-      }
-      if ((await deps.registry.countActive({ kind: "ip", ip: sourceIp })) >= s.maxConnectionsPerIp) {
-        return reject(429, ErrorCode.CONNECTION_LIMIT);
-      }
-    } catch {
-      return reject(503, ErrorCode.REDIS_UNAVAILABLE);
-    }
-
     let playerId: number;
     try {
       const meta = await deps.tickets.consume(ticket);
@@ -238,10 +227,17 @@ export function createRealtimeLambdaCore(deps: RealtimeLambdaDeps): RealtimeLamb
     }
 
     try {
-      if ((await deps.registry.countActive({ kind: "user", playerId })) >= s.maxConnectionsPerUser) {
+      const outcome = await deps.registry.tryRegister(
+        { connectionId, playerId, sourceIp, connectedAt: now() },
+        {
+          maxConnections: s.maxConnections,
+          maxConnectionsPerUser: s.maxConnectionsPerUser,
+          maxConnectionsPerIp: s.maxConnectionsPerIp,
+        },
+      );
+      if (outcome === "limit_exceeded") {
         return reject(429, ErrorCode.CONNECTION_LIMIT);
       }
-      await deps.registry.register({ connectionId, playerId, sourceIp, connectedAt: now() });
     } catch {
       return reject(503, ErrorCode.REDIS_UNAVAILABLE);
     }

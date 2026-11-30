@@ -4,13 +4,14 @@ import { createLogger } from "../observability/logger.js";
 import { createOnlinePresenceStore } from "../presence/onlineStore.js";
 import { ErrorCode } from "../protocol/schemas.js";
 import { createRedisHandle, type RedisHandle } from "../redis/client.js";
-import { loadLambdaConfig } from "./config.js";
+import { loadLambdaConfig, type LambdaConfig } from "./config.js";
 import {
   createRealtimeLambdaCore,
   isApiGatewayWebSocketEvent,
   type RealtimeLambdaCore,
 } from "./core.js";
 import { createRedisConnectionRegistry } from "./registry.js";
+import { createRedisUrlResolver } from "./secrets.js";
 import { createAsyncInvoker, createManagementApiPoster } from "./transport.js";
 
 /**
@@ -19,13 +20,18 @@ import { createAsyncInvoker, createManagementApiPoster } from "./transport.js";
  *
  * Module scope is reused across warm invocations of one execution environment only.
  * Nothing here is shared between environments; all shared state lives in Redis.
+ *
+ * REDIS_URL is resolved asynchronously (env or SSM SecureString) and cached here.
  */
 
-const config = loadLambdaConfig();
-const logger = createLogger({ level: config.LOG_LEVEL });
+type BootState = {
+  config: LambdaConfig;
+  redis: RedisHandle;
+  core: RealtimeLambdaCore;
+};
 
-let redis: RedisHandle | null = null;
-let core: RealtimeLambdaCore | null = null;
+let boot: Promise<BootState> | null = null;
+const logger = createLogger({ level: process.env.LOG_LEVEL ?? "info" });
 
 async function ensureRedisReady(handle: RedisHandle, timeoutMs: number): Promise<void> {
   if (!handle.client.isOpen) {
@@ -49,61 +55,84 @@ async function ensureRedisReady(handle: RedisHandle, timeoutMs: number): Promise
   });
 }
 
-async function getCore(): Promise<RealtimeLambdaCore> {
-  if (!redis) {
-    redis = createRedisHandle({
-      url: config.REDIS_URL,
-      onError: (error) => logger.warn({ err: error.message }, "redis client error"),
-    });
-  }
+async function bootstrap(): Promise<BootState> {
+  // Resolve the Redis URL before loadLambdaConfig so missing production secrets fail closed
+  // instead of falling back to the persistent-server localhost default.
+  const redisUrl = await createRedisUrlResolver({ env: process.env }).resolve();
+  process.env.REDIS_URL = redisUrl;
+
+  const config = loadLambdaConfig();
+  const requireTls = config.NODE_ENV === "production" && !process.env.LAMBDA_ENDPOINT;
+
+  const redis = createRedisHandle({
+    url: config.REDIS_URL,
+    connectTimeoutMs: 5_000,
+    maxReconnectAttempts: 5,
+    requireTls,
+    onError: (error) => logger.warn({ err: error.message }, "redis client error"),
+  });
   await ensureRedisReady(redis, 2_000);
 
-  if (!core) {
-    core = createRealtimeLambdaCore({
-      settings: {
-        allowedOrigins: config.WS_ALLOWED_ORIGINS,
-        allowMissingOrigin: config.WS_ALLOW_MISSING_ORIGIN,
-        heartbeatIntervalMs: config.WS_HEARTBEAT_INTERVAL_MS,
-        maxPayloadBytes: config.WS_MAX_PAYLOAD_BYTES,
-        maxRoomsPerConnection: config.WS_MAX_ROOMS_PER_CONNECTION,
-        maxConnections: config.WS_MAX_CONNECTIONS,
-        maxConnectionsPerUser: config.WS_MAX_CONNECTIONS_PER_USER,
-        maxConnectionsPerIp: config.WS_MAX_CONNECTIONS_PER_IP,
-        readyDeliveryAttempts: config.WS_READY_DELIVERY_ATTEMPTS,
-        readyDeliveryBaseDelayMs: config.WS_READY_DELIVERY_BASE_DELAY_MS,
-      },
-      logger,
-      registry: createRedisConnectionRegistry({
-        redis: redis.client,
-        prefix: config.WS_REGISTRY_PREFIX,
-        ttlSeconds: config.WS_REGISTRY_TTL_SECONDS,
-      }),
-      tickets: createTicketStore({
-        redis: redis.ticketClient,
-        keyPrefix: config.WS_TICKET_REDIS_PREFIX,
-      }),
-      grants: createRoomGrantStore({
-        redis: redis.ticketClient,
-        keyPrefix: config.WS_ROOM_GRANT_REDIS_PREFIX,
-      }),
-      presence: createOnlinePresenceStore({
-        redis: redis.client,
-        onlineSetKey: config.PRESENCE_ONLINE_SET_KEY,
-        connHashKey: config.PRESENCE_CONN_HASH_KEY,
-        logger,
-      }),
-      poster: createManagementApiPoster({
-        endpoint: config.WS_MANAGEMENT_ENDPOINT,
-        region: config.AWS_REGION,
-      }),
-      invokeReady: createAsyncInvoker({
-        functionName: config.readyFunctionName,
-        region: config.AWS_REGION,
-        endpoint: config.LAMBDA_ENDPOINT,
-      }),
+  const core = createRealtimeLambdaCore({
+    settings: {
+      allowedOrigins: config.WS_ALLOWED_ORIGINS,
+      allowMissingOrigin: config.WS_ALLOW_MISSING_ORIGIN,
+      heartbeatIntervalMs: config.WS_HEARTBEAT_INTERVAL_MS,
+      maxPayloadBytes: config.WS_MAX_PAYLOAD_BYTES,
+      maxRoomsPerConnection: config.WS_MAX_ROOMS_PER_CONNECTION,
+      maxConnections: config.WS_MAX_CONNECTIONS,
+      maxConnectionsPerUser: config.WS_MAX_CONNECTIONS_PER_USER,
+      maxConnectionsPerIp: config.WS_MAX_CONNECTIONS_PER_IP,
+      readyDeliveryAttempts: config.WS_READY_DELIVERY_ATTEMPTS,
+      readyDeliveryBaseDelayMs: config.WS_READY_DELIVERY_BASE_DELAY_MS,
+    },
+    logger: createLogger({ level: config.LOG_LEVEL }),
+    registry: createRedisConnectionRegistry({
+      redis: redis.client,
+      prefix: config.WS_REGISTRY_PREFIX,
+      ttlSeconds: config.WS_REGISTRY_TTL_SECONDS,
+    }),
+    tickets: createTicketStore({
+      redis: redis.ticketClient,
+      keyPrefix: config.WS_TICKET_REDIS_PREFIX,
+    }),
+    grants: createRoomGrantStore({
+      redis: redis.ticketClient,
+      keyPrefix: config.WS_ROOM_GRANT_REDIS_PREFIX,
+    }),
+    presence: createOnlinePresenceStore({
+      redis: redis.client,
+      onlineSetKey: config.PRESENCE_ONLINE_SET_KEY,
+      connHashKey: config.PRESENCE_CONN_HASH_KEY,
+      expiryZSetKey: config.PRESENCE_EXPIRY_ZSET_KEY,
+      ttlSeconds: config.PRESENCE_TTL_SECONDS,
+      logger: createLogger({ level: config.LOG_LEVEL }),
+    }),
+    poster: createManagementApiPoster({
+      endpoint: config.WS_MANAGEMENT_ENDPOINT,
+      region: config.AWS_REGION,
+    }),
+    invokeReady: createAsyncInvoker({
+      functionName: config.readyFunctionName,
+      region: config.AWS_REGION,
+      endpoint: config.LAMBDA_ENDPOINT,
+    }),
+  });
+
+  return { config, redis, core };
+}
+
+async function getCore(): Promise<RealtimeLambdaCore> {
+  if (!boot) {
+    boot = bootstrap().catch((error: unknown) => {
+      // Allow the next invocation to retry initialisation after a transient failure.
+      boot = null;
+      throw error;
     });
   }
-  return core;
+  const state = await boot;
+  await ensureRedisReady(state.redis, 2_000);
+  return state.core;
 }
 
 export const handler = async (event: unknown): Promise<unknown> => {

@@ -1,0 +1,17 @@
+.git
+.github
+.cursor
+.env
+.env.*
+!.env.example
+node_modules
+tests
+coverage
+*.md
+scripts
+Dockerfile
+eslint.config.*
+vitest.config.*
+tsconfig.json
+tsconfig.build.json
+src

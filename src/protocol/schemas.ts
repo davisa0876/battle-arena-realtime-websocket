@@ -91,6 +91,8 @@ export const PvpInvitationChangedSchema = z.object({
   payload: z
     .object({
       invitation_id: z.string().uuid(),
+      /** Terminal/pending status from Laravel (accept/decline/cancel/expire paths). */
+      status: z.string().min(1).optional(),
     })
     .strict(),
 });

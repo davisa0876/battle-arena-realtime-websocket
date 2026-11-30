@@ -19,10 +19,23 @@ export type CountScope =
   | { kind: "user"; playerId: number }
   | { kind: "ip"; ip: string };
 
+export type TryRegisterLimits = {
+  maxConnections: number;
+  maxConnectionsPerUser: number;
+  maxConnectionsPerIp: number;
+};
+
+export type TryRegisterResult = "registered" | "limit_exceeded";
+
 export interface ConnectionRegistryStore {
   isReady(): boolean;
   countActive(scope: CountScope): Promise<number>;
   register(record: ConnectionRecord): Promise<void>;
+  /**
+   * Atomically enforce connection limits and register. Concurrent connects cannot
+   * exceed the configured caps (Lua EVAL — requires +eval on the realtime ACL).
+   */
+  tryRegister(record: ConnectionRecord, limits: TryRegisterLimits): Promise<TryRegisterResult>;
   get(connectionId: string): Promise<ConnectionRecord | null>;
   /** Removes the connection exactly once. Returns the removed record, or null if already gone. */
   unregister(connectionId: string): Promise<ConnectionRecord | null>;
@@ -34,6 +47,31 @@ export interface ConnectionRegistryStore {
   /** Drops every subscription to a room and returns the former subscriber connection IDs. */
   dropRoom(roomId: string): Promise<string[]>;
 }
+
+/**
+ * KEYS[1]=conn HASH, KEYS[2]=all ZSET, KEYS[3]=user ZSET, KEYS[4]=ip ZSET
+ * ARGV: connectionId, playerId, sourceIp, connectedAt, expiresAt, ttl, maxAll, maxUser, maxIp, now
+ * Returns 1 on success, 0 when a limit would be exceeded.
+ */
+const TRY_REGISTER_SCRIPT = `
+local now = ARGV[10]
+local allCount = redis.call('ZCOUNT', KEYS[2], now, '+inf')
+if allCount >= tonumber(ARGV[7]) then return 0 end
+local userCount = redis.call('ZCOUNT', KEYS[3], now, '+inf')
+if userCount >= tonumber(ARGV[8]) then return 0 end
+local ipCount = redis.call('ZCOUNT', KEYS[4], now, '+inf')
+if ipCount >= tonumber(ARGV[9]) then return 0 end
+redis.call('HSET', KEYS[1], 'player_id', ARGV[2], 'source_ip', ARGV[3], 'connected_at', ARGV[4])
+redis.call('EXPIRE', KEYS[1], ARGV[6])
+redis.call('ZADD', KEYS[2], ARGV[5], ARGV[1])
+redis.call('EXPIRE', KEYS[2], ARGV[6])
+redis.call('ZADD', KEYS[3], ARGV[5], ARGV[1])
+redis.call('EXPIRE', KEYS[3], ARGV[6])
+redis.call('ZADD', KEYS[4], ARGV[5], ARGV[1])
+redis.call('EXPIRE', KEYS[4], ARGV[6])
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
+return 1
+`;
 
 export function createRedisConnectionRegistry(deps: {
   redis: RedisClientType;
@@ -65,6 +103,27 @@ export function createRedisConnectionRegistry(deps: {
   const liveMembers = async (key: string): Promise<string[]> =>
     deps.redis.zRangeByScore(key, String(now()), "+inf");
 
+  const writeRegister = async (record: ConnectionRecord): Promise<void> => {
+    const expiresAt = now() + deps.ttlSeconds * 1000;
+    const ttl = deps.ttlSeconds;
+    await deps.redis
+      .multi()
+      .hSet(connKey(record.connectionId), {
+        player_id: String(record.playerId),
+        source_ip: record.sourceIp,
+        connected_at: String(record.connectedAt),
+      })
+      .expire(connKey(record.connectionId), ttl)
+      .zAdd(allKey, { score: expiresAt, value: record.connectionId })
+      .expire(allKey, ttl)
+      .zAdd(userKey(record.playerId), { score: expiresAt, value: record.connectionId })
+      .expire(userKey(record.playerId), ttl)
+      .zAdd(ipKey(record.sourceIp), { score: expiresAt, value: record.connectionId })
+      .expire(ipKey(record.sourceIp), ttl)
+      .zRemRangeByScore(allKey, "-inf", String(now()))
+      .exec();
+  };
+
   return {
     isReady() {
       return deps.redis.isReady;
@@ -75,24 +134,32 @@ export function createRedisConnectionRegistry(deps: {
     },
 
     async register(record) {
+      await writeRegister(record);
+    },
+
+    async tryRegister(record, limits) {
       const expiresAt = now() + deps.ttlSeconds * 1000;
-      const ttl = deps.ttlSeconds;
-      await deps.redis
-        .multi()
-        .hSet(connKey(record.connectionId), {
-          player_id: String(record.playerId),
-          source_ip: record.sourceIp,
-          connected_at: String(record.connectedAt),
-        })
-        .expire(connKey(record.connectionId), ttl)
-        .zAdd(allKey, { score: expiresAt, value: record.connectionId })
-        .expire(allKey, ttl)
-        .zAdd(userKey(record.playerId), { score: expiresAt, value: record.connectionId })
-        .expire(userKey(record.playerId), ttl)
-        .zAdd(ipKey(record.sourceIp), { score: expiresAt, value: record.connectionId })
-        .expire(ipKey(record.sourceIp), ttl)
-        .zRemRangeByScore(allKey, "-inf", String(now()))
-        .exec();
+      const result = await deps.redis.eval(TRY_REGISTER_SCRIPT, {
+        keys: [
+          connKey(record.connectionId),
+          allKey,
+          userKey(record.playerId),
+          ipKey(record.sourceIp),
+        ],
+        arguments: [
+          record.connectionId,
+          String(record.playerId),
+          record.sourceIp,
+          String(record.connectedAt),
+          String(expiresAt),
+          String(deps.ttlSeconds),
+          String(limits.maxConnections),
+          String(limits.maxConnectionsPerUser),
+          String(limits.maxConnectionsPerIp),
+          String(now()),
+        ],
+      });
+      return Number(result) === 1 ? "registered" : "limit_exceeded";
     },
 
     async get(connectionId) {
