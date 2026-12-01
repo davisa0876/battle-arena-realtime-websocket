@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { createOnlinePresenceStore } from "../../src/presence/onlineStore.js";
+import {
+  CONNECT_SCRIPT,
+  createOnlinePresenceStore,
+  DISCONNECT_SCRIPT,
+} from "../../src/presence/onlineStore.js";
 
 function fakeRedis() {
   const set = new Set<string>();
@@ -67,6 +71,12 @@ function fakeRedis() {
 }
 
 describe("online presence store", () => {
+  it("does not use HGET inside presence Lua (keeps ACL surface small)", () => {
+    expect(CONNECT_SCRIPT).not.toMatch(/\bHGET\b/i);
+    expect(DISCONNECT_SCRIPT).not.toMatch(/\bHGET\b/i);
+    expect(DISCONNECT_SCRIPT).toMatch(/HINCRBY/);
+  });
+
   it("adds on first connect and removes after last disconnect", async () => {
     const redis = fakeRedis();
     const store = createOnlinePresenceStore({

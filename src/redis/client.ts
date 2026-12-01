@@ -7,6 +7,8 @@ export type RedisHandle = {
   ticketClient: RedisTicketClient;
   connect: () => Promise<void>;
   disconnect: () => Promise<void>;
+  /** Force-close without waiting for a clean QUIT (failed bootstrap / leak prevention). */
+  destroy: () => Promise<void>;
   ping: () => Promise<boolean>;
 };
 
@@ -16,6 +18,11 @@ export type RedisHandleOptions = {
   connectTimeoutMs?: number;
   /** Max reconnect attempts before giving up (default 20 local / tighter for Lambda). */
   maxReconnectAttempts?: number;
+  /**
+   * When true, reject commands while disconnected instead of queuing them unboundedly.
+   * Required for Lambda so a failed init cannot accumulate a backlog.
+   */
+  disableOfflineQueue?: boolean;
   /**
    * When true, reject non-TLS URLs (`redis://`). Production Lambda must use `rediss://`.
    * Local Compose keeps `redis://redis:6379`.
@@ -50,11 +57,13 @@ export function createRedisHandle(options: RedisHandleOptions): RedisHandle {
   const connectTimeoutMs = options.connectTimeoutMs ?? 5_000;
   const maxReconnectAttempts = options.maxReconnectAttempts ?? 20;
   const requireTls = options.requireTls ?? false;
+  const disableOfflineQueue = options.disableOfflineQueue ?? false;
 
   assertRedisUrl(options.url, requireTls);
 
   const client: RedisClientType = createClient({
     url: options.url,
+    disableOfflineQueue,
     socket: {
       connectTimeout: connectTimeoutMs,
       reconnectStrategy(retries) {
@@ -94,6 +103,16 @@ export function createRedisHandle(options: RedisHandleOptions): RedisHandle {
     async disconnect() {
       if (client.isOpen) {
         await client.quit();
+      }
+    },
+    async destroy() {
+      try {
+        client.removeAllListeners();
+        if (client.isOpen) {
+          await client.disconnect();
+        }
+      } catch {
+        // Best-effort cleanup after a failed bootstrap.
       }
     },
     async ping() {

@@ -23,4 +23,10 @@ describe("SAM template", () => {
     expect(template).toContain("RouteKey: $disconnect");
     expect(template).toContain("RouteKey: $default");
   });
+
+  it("sets IntegrationMethod POST on the WebSocket Lambda proxy integration", () => {
+    expect(template).toMatch(
+      /RealtimeIntegration:[\s\S]*?IntegrationType: AWS_PROXY[\s\S]*?IntegrationMethod: POST/,
+    );
+  });
 });

@@ -10,8 +10,10 @@ export type OnlinePresenceStore = {
  * Atomic connect: purge expired members, HINCRBY, SADD on first conn, refresh expiry score + TTLs.
  * KEYS[1]=conns HASH, KEYS[2]=online SET, KEYS[3]=expiry ZSET
  * ARGV[1]=playerId, ARGV[2]=nowMs, ARGV[3]=expiresAtMs, ARGV[4]=ttlSeconds
+ *
+ * Commands inside this script (ACL-relevant): ZRANGEBYSCORE, HDEL, SREM, ZREM, HINCRBY, SADD, ZADD, EXPIRE.
  */
-const CONNECT_SCRIPT = `
+export const CONNECT_SCRIPT = `
 local stale = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[2])
 for _, id in ipairs(stale) do
   redis.call('HDEL', KEYS[1], id)
@@ -30,22 +32,17 @@ return count
 `;
 
 /**
- * Atomic disconnect: purge expired, HINCRBY -1 (floor at 0), clear membership when last conn leaves.
- * Idempotent when the player is already absent (returns 0 without going negative).
+ * Atomic disconnect without HGET: HINCRBY -1 floors absent players (creates -1 → cleared).
+ * Idempotent when the player is already absent.
+ *
+ * Commands inside this script (ACL-relevant): ZRANGEBYSCORE, HDEL, SREM, ZREM, HINCRBY, ZADD, EXPIRE.
  */
-const DISCONNECT_SCRIPT = `
+export const DISCONNECT_SCRIPT = `
 local stale = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[2])
 for _, id in ipairs(stale) do
   redis.call('HDEL', KEYS[1], id)
   redis.call('SREM', KEYS[2], id)
   redis.call('ZREM', KEYS[3], id)
-end
-local current = tonumber(redis.call('HGET', KEYS[1], ARGV[1]) or '0')
-if current <= 0 then
-  redis.call('HDEL', KEYS[1], ARGV[1])
-  redis.call('SREM', KEYS[2], ARGV[1])
-  redis.call('ZREM', KEYS[3], ARGV[1])
-  return 0
 end
 local count = redis.call('HINCRBY', KEYS[1], ARGV[1], -1)
 if count <= 0 then
@@ -64,7 +61,7 @@ return count
 /**
  * Redis-backed WS presence: SET of online player IDs + HASH of connection counts + expiry ZSET.
  * Multi-tab safe via refcount; best-effort (failures are logged, never throw to callers).
- * Stale members (missed $disconnect) age out via expiry scores without periodic polling.
+ * Laravel lists online trainers from the expiry ZSET (live scores only), not the raw SET.
  */
 export function createOnlinePresenceStore(deps: {
   redis: RedisClientType;
