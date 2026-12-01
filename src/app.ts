@@ -48,6 +48,8 @@ export function createApp(deps: { config: AppConfig; logger: Logger }): App {
     redis: redis.client,
     onlineSetKey: deps.config.PRESENCE_ONLINE_SET_KEY,
     connHashKey: deps.config.PRESENCE_CONN_HASH_KEY,
+    expiryZSetKey: deps.config.PRESENCE_EXPIRY_ZSET_KEY,
+    ttlSeconds: deps.config.PRESENCE_TTL_SECONDS,
     logger: deps.logger,
   });
 

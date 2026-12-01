@@ -27,12 +27,20 @@ const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   HOST: z.string().default("0.0.0.0"),
   PORT: z.coerce.number().int().min(1).max(65535).default(3001),
+  /**
+   * Persistent server / local Compose default to localhost.
+   * Lambda rejects a missing URL after async secret resolution (see src/lambda/secrets.ts).
+   */
   REDIS_URL: z.string().url().default("redis://127.0.0.1:6379"),
   WS_TICKET_REDIS_PREFIX: z.string().min(1).default("battle-arena:ws-ticket:"),
   WS_TICKET_TTL_SECONDS: z.coerce.number().int().min(5).max(300).default(30),
   WS_ROOM_GRANT_REDIS_PREFIX: z.string().min(1).default("battle-arena:ws-room-grant:"),
   PRESENCE_ONLINE_SET_KEY: z.string().min(1).default("battle-arena:presence:online"),
   PRESENCE_CONN_HASH_KEY: z.string().min(1).default("battle-arena:presence:conns"),
+  /** Sorted-set of player IDs scored by expiry; used to purge stale presence without polling. */
+  PRESENCE_EXPIRY_ZSET_KEY: z.string().min(1).default("battle-arena:presence:expiry"),
+  /** Presence key TTL / expiry score horizon (aligned with registry TTL by default). */
+  PRESENCE_TTL_SECONDS: z.coerce.number().int().min(60).max(172_800).default(7_260),
   REALTIME_NOTIFICATIONS_CHANNEL: z
     .string()
     .min(1)
@@ -82,6 +90,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     WS_ROOM_GRANT_REDIS_PREFIX: env.WS_ROOM_GRANT_REDIS_PREFIX,
     PRESENCE_ONLINE_SET_KEY: env.PRESENCE_ONLINE_SET_KEY,
     PRESENCE_CONN_HASH_KEY: env.PRESENCE_CONN_HASH_KEY,
+    PRESENCE_EXPIRY_ZSET_KEY: env.PRESENCE_EXPIRY_ZSET_KEY,
+    PRESENCE_TTL_SECONDS: env.PRESENCE_TTL_SECONDS,
     REALTIME_NOTIFICATIONS_CHANNEL: env.REALTIME_NOTIFICATIONS_CHANNEL,
     WS_MAX_ROOMS_PER_CONNECTION: env.WS_MAX_ROOMS_PER_CONNECTION,
     WS_ALLOWED_ORIGINS: env.WS_ALLOWED_ORIGINS,

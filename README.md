@@ -122,7 +122,11 @@ Project rules live in `.cursor/rules/` (`00`–`70`) and encode architecture, Ty
 
 ## AWS Lambda adapter (API Gateway WebSocket)
 
-`src/lambda/` is an event-driven variant of the same gateway for API Gateway WebSocket + Lambda. The persistent server above is unchanged and remains the local-development transport.
+**Decision D2:** Compose keeps this Lambda adapter + Gateway Emulator as the single default Docker environment. The persistent server (`src/index.ts`, repository `Dockerfile`) remains for standalone execution and tests. No parallel Docker environments. Laravel stays authoritative for all business logic.
+
+Deployment definition: `template.yaml` / `docs/AWS_SERVERLESS.md` (not deployed; CP-07). Production loads the Redis URL from Parameter Store (`REDIS_URL_PARAMETER_NAME`); local Compose sets `REDIS_URL` directly.
+
+`src/lambda/` is an event-driven variant of the same gateway for API Gateway WebSocket + Lambda.
 
 | Persistent server | Lambda adapter |
 | --- | --- |

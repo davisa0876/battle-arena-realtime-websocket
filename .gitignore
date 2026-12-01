@@ -7,3 +7,7 @@ coverage/
 .DS_Store
 .vite/
 *.tsbuildinfo
+
+# SAM / Lambda production package (scripts/build-lambda.sh)
+.aws-build/
+.aws-sam/

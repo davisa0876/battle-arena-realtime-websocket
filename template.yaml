@@ -1,0 +1,186 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Battle Arena Realtime - Node.js WebSocket Lambda behind API Gateway WebSocket API.
+
+# Procedure and limitations: docs/AWS_SERVERLESS.md
+# Deployment region: us-east-1 (see samconfig.toml).
+#
+# No secret value appears here. The function receives REDIS_URL_PARAMETER_NAME and loads
+# the SecureString asynchronously at cold start (cached per execution environment).
+# Never use deploy-time SSM substitution (it would store clear text in the function config).
+#
+# No Redis Pub/Sub subscriber. Laravel invokes this function asynchronously for hints.
+
+Parameters:
+  RedisRealtimeUrlParameterName:
+    Type: String
+    AllowedPattern: '^/[A-Za-z0-9_./-]+$'
+    Description: SSM SecureString holding the realtime Redis URL (rediss://).
+  AllowedOrigins:
+    Type: String
+    AllowedPattern: '^https://.+'
+    Description: Comma-separated browser origins allowed for WebSocket upgrades.
+  AllowMissingOrigin:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'true'
+    Description: Allow native clients that omit the Origin header.
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [x86_64]
+    Timeout: 29
+    MemorySize: 256
+    Environment:
+      Variables:
+        NODE_ENV: production
+        LOG_LEVEL: info
+        WS_TICKET_REDIS_PREFIX: 'battle-arena:ws-ticket:'
+        WS_ROOM_GRANT_REDIS_PREFIX: 'battle-arena:ws-room-grant:'
+        WS_REGISTRY_PREFIX: 'battle-arena:ws-registry:'
+        WS_REGISTRY_TTL_SECONDS: '7260'
+        PRESENCE_ONLINE_SET_KEY: 'battle-arena:presence:online'
+        PRESENCE_CONN_HASH_KEY: 'battle-arena:presence:conns'
+        PRESENCE_EXPIRY_ZSET_KEY: 'battle-arena:presence:expiry'
+        PRESENCE_TTL_SECONDS: '7260'
+        WS_HEARTBEAT_INTERVAL_MS: '30000'
+        WS_HEARTBEAT_TIMEOUT_MS: '60000'
+        WS_MAX_PAYLOAD_BYTES: '8192'
+        WS_MAX_CONNECTIONS: '1000'
+        WS_MAX_CONNECTIONS_PER_USER: '5'
+        WS_MAX_CONNECTIONS_PER_IP: '20'
+        WS_MAX_ROOMS_PER_CONNECTION: '5'
+        WS_READY_DELIVERY_ATTEMPTS: '6'
+        WS_READY_DELIVERY_BASE_DELAY_MS: '50'
+
+Resources:
+  RealtimeLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-realtime
+      RetentionInDays: 7
+
+  WebSocketApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${AWS::StackName}-ws
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: '$request.body.type'
+      # Access logs stay off so query-string tickets are never captured.
+
+  RealtimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: realtime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt RealtimeLogGroup.Arn
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${RedisRealtimeUrlParameterName}
+              - Effect: Allow
+                Action: execute-api:ManageConnections
+                Resource: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*/@connections/*
+              # Self-invoke for deferred connection.ready (ARN constructed to avoid a role↔function cycle).
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-realtime
+
+  RealtimeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-realtime
+      # Built by scripts/build-lambda.sh (production node_modules + dist only).
+      CodeUri: .aws-build/realtime
+      Handler: dist/lambda/handler.handler
+      Role: !GetAtt RealtimeRole.Arn
+      Environment:
+        Variables:
+          REDIS_URL_PARAMETER_NAME: !Ref RedisRealtimeUrlParameterName
+          WS_ALLOWED_ORIGINS: !Ref AllowedOrigins
+          WS_ALLOW_MISSING_ORIGIN: !Ref AllowMissingOrigin
+          WS_MANAGEMENT_ENDPOINT: !Sub https://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/prod
+          WS_READY_FUNCTION_NAME: !Sub ${AWS::StackName}-realtime
+
+  RealtimeIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationMethod: POST
+      IntegrationUri: !Sub arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${RealtimeFunction.Arn}/invocations
+
+  ConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: $connect
+      AuthorizationType: NONE
+      Target: !Sub integrations/${RealtimeIntegration}
+
+  DisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: $disconnect
+      AuthorizationType: NONE
+      Target: !Sub integrations/${RealtimeIntegration}
+
+  DefaultRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: $default
+      AuthorizationType: NONE
+      Target: !Sub integrations/${RealtimeIntegration}
+
+  WebSocketDeployment:
+    Type: AWS::ApiGatewayV2::Deployment
+    DependsOn:
+      - ConnectRoute
+      - DisconnectRoute
+      - DefaultRoute
+    Properties:
+      ApiId: !Ref WebSocketApi
+
+  WebSocketStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref WebSocketApi
+      StageName: prod
+      DeploymentId: !Ref WebSocketDeployment
+      DefaultRouteSettings:
+        LoggingLevel: OFF
+        DataTraceEnabled: false
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+
+  RealtimeInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref RealtimeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*
+
+Outputs:
+  WebSocketUri:
+    Description: Public wss URL for clients (set PUBLIC_WS_URL on the API to this value).
+    Value: !Sub wss://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/prod
+  RealtimeFunctionName:
+    Description: Function name for Laravel PVP_REALTIME_LAMBDA_FUNCTION.
+    Value: !Ref RealtimeFunction
+  RealtimeFunctionArn:
+    Description: Function ARN for the API Lambda invoke permission.
+    Value: !GetAtt RealtimeFunction.Arn

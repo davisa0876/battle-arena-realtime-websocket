@@ -1,0 +1,90 @@
+name: Deploy realtime to AWS
+
+# Manual deployment only. Procedure: docs/AWS_SERVERLESS.md
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-aws-realtime
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  AWS_ROLE_ARN: ${{ vars.AWS_REALTIME_DEPLOY_ROLE_ARN }}
+  SAM_STACK_NAME: battle-arena-realtime
+
+jobs:
+  build-and-deploy:
+    name: Build artifact, package and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Require the main branch
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Deployments are only allowed from main (selected: $GITHUB_REF)."
+            exit 1
+          fi
+
+      - name: Require deploy role variable
+        run: |
+          if [ -z "$AWS_ROLE_ARN" ]; then
+            echo "::error::Set repository variable AWS_REALTIME_DEPLOY_ROLE_ARN (OIDC role ARN)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Build production Lambda package
+        run: bash scripts/build-lambda.sh
+
+      - name: Set up SAM CLI
+        uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Validate template
+        run: sam validate --lint
+
+      - name: Assume the deployment role (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: realtime-deploy-${{ github.run_id }}
+
+      - name: Require SAM parameter file
+        env:
+          SAM_PARAMS: ${{ vars.AWS_REALTIME_SAM_PARAMETER_OVERRIDES }}
+        run: |
+          if [ -z "$SAM_PARAMS" ]; then
+            echo "::error::Set repository variable AWS_REALTIME_SAM_PARAMETER_OVERRIDES."
+            exit 1
+          fi
+          echo "SAM parameter overrides are set (${#SAM_PARAMS} chars)."
+
+      - name: Deploy SAM stack
+        env:
+          SAM_PARAMS: ${{ vars.AWS_REALTIME_SAM_PARAMETER_OVERRIDES }}
+        run: |
+          sam deploy \
+            --stack-name "$SAM_STACK_NAME" \
+            --resolve-s3 \
+            --capabilities CAPABILITY_IAM \
+            --no-confirm-changeset \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides $SAM_PARAMS
