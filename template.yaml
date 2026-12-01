@@ -101,7 +101,8 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub ${AWS::StackName}-realtime
-      CodeUri: .
+      # Built by scripts/build-lambda.sh (production node_modules + dist only).
+      CodeUri: .aws-build/realtime
       Handler: dist/lambda/handler.handler
       Role: !GetAtt RealtimeRole.Arn
       Environment:

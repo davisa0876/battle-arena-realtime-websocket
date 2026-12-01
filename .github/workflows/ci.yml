@@ -36,7 +36,8 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "26"
+          # Match Lambda runtime (nodejs22.x) and package engines guidance.
+          node-version: "22"
           cache: npm
 
       - name: Install dependencies
@@ -56,3 +57,41 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  lambda-artifact:
+    name: lambda-artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Build and size-check production package
+        run: bash scripts/build-lambda.sh
+
+      - name: Set up SAM CLI
+        uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+
+      - name: Validate SAM template
+        run: |
+          # SAM validate reads CodeUri; artifact must already exist from the build step.
+          sam validate --lint
+
+      - name: Refuse secrets / source trees in artifact
+        run: |
+          test -f .aws-build/realtime/dist/lambda/handler.js
+          test -d .aws-build/realtime/node_modules
+          test ! -d .aws-build/realtime/src
+          test ! -d .aws-build/realtime/tests
+          if find .aws-build/realtime -name '.env*' | grep -E '.'; then
+            echo "::error::Forbidden env file in Lambda package"
+            exit 1
+          fi
+          echo "Artifact security checks OK"

@@ -29,4 +29,10 @@ describe("SAM template", () => {
       /RealtimeIntegration:[\s\S]*?IntegrationType: AWS_PROXY[\s\S]*?IntegrationMethod: POST/,
     );
   });
+
+  it("packages the prebuilt production artifact directory only", () => {
+    expect(template).toMatch(/CodeUri:\s*\.aws-build\/realtime/);
+    expect(template).toContain("Handler: dist/lambda/handler.handler");
+    expect(template).not.toMatch(/CodeUri:\s*\.\s*$/m);
+  });
 });

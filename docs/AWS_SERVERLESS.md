@@ -1,13 +1,16 @@
 # Serverless deployment definition (AWS SAM + Node.js 22)
 
-Status: **CP-04 production readiness implemented; never deployed.** Plan: `battle-arena-infra/docs/aws/AWS_DEPLOYMENT_CHECKPOINT.md`.
+Status: **CP-06 artifact validation complete (zip packaging). CP-07 workflows prepared; never deployed.** Plan: `battle-arena-infra/docs/aws/AWS_DEPLOYMENT_CHECKPOINT.md`. Owner checklist: `battle-arena-infra/docs/aws/OWNER_MANUAL_AWS_CHECKLIST.md`.
 
 ## Decision D2
 
 - Compose keeps the **Lambda adapter + Gateway Emulator** as the single default Docker environment.
-- The persistent WebSocket server (`src/index.ts`, repository `Dockerfile`) remains for standalone execution and tests.
-- No parallel Docker environments.
-- Laravel remains authoritative for all business logic; this function is transport only.
+- The persistent WebSocket server remains for standalone execution and tests.
+- No parallel Docker environments. Laravel stays authoritative.
+
+## Decision D5
+
+**Zip packaging** via `scripts/build-lambda.sh` → `.aws-build/realtime` (`CodeUri`). Production `npm ci --omit=dev` + `dist/`. Measured (2026-12-01): **23 MB** unzipped, **6 MB** zip.
 
 ## Files
 
@@ -15,43 +18,28 @@ Status: **CP-04 production readiness implemented; never deployed.** Plan: `battl
 |---|---|
 | `template.yaml` | WebSocket API, realtime Lambda, role, 7-day log group |
 | `samconfig.toml` | region (`us-east-1`); no secrets |
-| `src/lambda/secrets.ts` | async Parameter Store SecureString load (cached per execution environment) |
-| `src/lambda/handler.ts` | cold-start bootstrap; rejects missing Redis configuration |
+| `scripts/build-lambda.sh` | production package + size budgets |
+| `.github/workflows/ci.yml` | includes `lambda-artifact` job |
+| `.github/workflows/deploy-aws.yml` | manual OIDC `sam deploy` from `main` |
+| `src/lambda/secrets.ts` | async SSM SecureString load |
+| `src/lambda/handler.ts` | cold-start bootstrap |
 
 ## Function
 
-| Function | Runtime | Timeout | Secret | AWS permissions |
+| Function | Runtime | Timeout | Secret | Permissions |
 |---|---|---|---|---|
-| `realtime` | `nodejs22.x` | 29 s | realtime Redis URL via `REDIS_URL_PARAMETER_NAME` | own log group, `ssm:GetParameter` on that one parameter, `execute-api:ManageConnections` on this API, `lambda:InvokeFunction` on itself (connection.ready) |
+| `realtime` | `nodejs22.x` | 29 s | realtime Redis URL via parameter name | logs, SSM GetParameter, ManageConnections, self-invoke |
 
-- No Redis Pub/Sub subscriber in production. Laravel invokes the function asynchronously (`PVP_REALTIME_DRIVER=lambda`).
-- Log group retention is 7 days. API Gateway access logs are off (query-string tickets must never be logged).
-- Secrets are loaded at cold start with the AWS SDK (`GetParameter` + decrypt). Never `${ssm:…}` at deploy time.
-- Production requires `rediss://` (TLS). Local Compose keeps `redis://redis:6379` and sets `REDIS_URL` directly (no SSM).
-
-## Parameters supplied at deploy time
-
-| Parameter | Meaning |
-|---|---|
-| `RedisRealtimeUrlParameterName` | SSM SecureString **name** for the realtime Redis URL |
-| `AllowedOrigins` | Comma-separated `https://…` browser origins |
-| `AllowMissingOrigin` | `true` (default) for native clients without Origin |
-
-## Build and validate (no AWS credentials needed)
+## Build and validate
 
 ```bash
-npm ci
-npm run build
+bash scripts/build-lambda.sh
 sam validate --lint
 ```
 
-Deployment (`sam deploy`) waits for checkpoint CP-07.
+Budgets (defaults): unzipped ≤ 80 MB, zip ≤ 40 MB.
 
-## Local compatibility
+## Deploy (CP-07 — owner)
 
-- Compose (`battle-arena-infra`): Lambda container image + gateway emulator; `REDIS_URL` in the environment.
-- Standalone persistent server: `npm run dev` / repository `Dockerfile`; Pub/Sub notifications still work locally only.
-
-## Still later
-
-Redis ACL application (CP-05), production artifact size CI (CP-06), deploy/CI (CP-07).
+1. Create OIDC role + set `AWS_REALTIME_DEPLOY_ROLE_ARN` and `AWS_REALTIME_SAM_PARAMETER_OVERRIDES`.
+2. Deploy **before** API so `WebSocketUri` / function name can be passed into the API stack.
