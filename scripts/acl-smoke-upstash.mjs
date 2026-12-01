@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 const EXPECTED_USER = "battle_arena_realtime";
 const CONNECT_TIMEOUT_MS = 5_000;
 const COMMAND_TIMEOUT_MS = 5_000;
+const TICKET_KEY_RE = /^battle-arena:ws-ticket:cp05-[0-9a-f]{16}$/;
 
 const CONNECT_SCRIPT = `
 local stale = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[2])
@@ -105,21 +106,6 @@ function fail(label, detail) {
   throw new Error(`FAIL: ${label}${detail ? ` — ${sanitize(detail)}` : ""}`);
 }
 
-async function expectNoperm(fn, label) {
-  try {
-    await fn();
-    fail(label, "expected NOPERM");
-  } catch (e) {
-    if (e instanceof Error && e.message.startsWith("FAIL:")) throw e;
-    const msg = sanitize(e?.message ?? e).toLowerCase();
-    if (msg.includes("noperm") || msg.includes("noper") || msg.includes("permission")) {
-      ok(`${label} (denied)`);
-      return;
-    }
-    fail(label, `unexpected error: ${sanitize(e?.message ?? e)}`);
-  }
-}
-
 async function withTimeout(promise, label) {
   let timer;
   try {
@@ -137,97 +123,122 @@ async function withTimeout(promise, label) {
   }
 }
 
-const url = process.env.REDIS_REALTIME_URL ?? "";
-if (!url) {
-  console.error("REDIS_REALTIME_URL is required. Do not commit it.");
-  process.exit(2);
+async function expectNoperm(fn, label) {
+  try {
+    await withTimeout(Promise.resolve().then(() => fn()), label);
+    fail(label, "expected NOPERM");
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith("FAIL:")) throw e;
+    const msg = sanitize(e?.message ?? e).toLowerCase();
+    if (msg.includes("noperm") || msg.includes("noper") || msg.includes("permission")) {
+      ok(`${label} (denied)`);
+      return;
+    }
+    fail(label, `unexpected error: ${sanitize(e?.message ?? e)}`);
+  }
 }
 
-const allowPlain = process.env.REDIS_SMOKE_ALLOW_PLAINTEXT === "1";
-const schemeOk =
-  url.startsWith("rediss://") || (allowPlain && url.startsWith("redis://"));
-if (!schemeOk) {
-  console.error(
-    allowPlain
-      ? "REDIS_REALTIME_URL must use redis:// or rediss://."
-      : "REDIS_REALTIME_URL must use rediss:// (TLS). Set REDIS_SMOKE_ALLOW_PLAINTEXT=1 only for disposable local Redis.",
-  );
-  process.exit(2);
+function assertTicketKey(key) {
+  if (typeof key !== "string" || !TICKET_KEY_RE.test(key)) {
+    fail(
+      "ticket key shape",
+      "expected battle-arena:ws-ticket:cp05- + 16 lowercase hex chars",
+    );
+  }
 }
 
-let parsed;
-try {
-  parsed = new URL(url);
-} catch {
-  console.error("REDIS_REALTIME_URL is not a valid URL.");
-  process.exit(2);
-}
-
-const expectedUser = process.env.REDIS_SMOKE_EXPECT_USER || EXPECTED_USER;
-if (parsed.username !== expectedUser) {
-  console.error(`ACL username mismatch: expected ${expectedUser}.`);
-  process.exit(2);
-}
-
-if (!allowPlain && parsed.protocol !== "rediss:") {
-  console.error("TLS required (rediss://) for non-local smoke.");
-  process.exit(2);
-}
-
-const requireTls = !allowPlain;
-const root = dirname(fileURLToPath(import.meta.url));
-const distClient = join(root, "../dist/redis/client.js");
-if (!existsSync(distClient)) {
-  console.error("dist/redis/client.js missing — run npm run build before creating the API ticket.");
-  process.exit(2);
-}
-
-let ticketKey = process.env.REDIS_TICKET_KEY ?? "";
-const handoff = process.env.REDIS_TICKET_PAYLOAD_FILE ?? "";
-if (!ticketKey && handoff && existsSync(handoff)) {
-  const parsedHandoff = JSON.parse(readFileSync(handoff, "utf8"));
-  ticketKey = parsedHandoff.key;
-}
-
-const runId = randomBytes(8).toString("hex");
-const smokePlayerId = randomInt(2_100_000_000, 2_147_000_000);
-const prefix = `battle-arena:ws-registry:cp05-${runId}:`;
-const connId = `c-${runId}`;
-const presencePrefix = `battle-arena:presence:cp05:${runId}:`;
-const presenceOnline = `${presencePrefix}online`;
-const presenceConns = `${presencePrefix}conns`;
-const presenceExpiry = `${presencePrefix}expiry`;
-const foreignLaravelKey = `battle-arena:laravel:cp05:${runId}:foreign`;
-
-console.log(
-  `CP-05 Node Redis smoke run_id=${runId} player_id=${smokePlayerId} target=${targetSummary(url)}`,
-);
-
-const mod = await import(pathToFileURL(distClient).href);
-const handle = mod.createRedisHandle({
-  url,
-  requireTls,
-  connectTimeoutMs: CONNECT_TIMEOUT_MS,
-  maxReconnectAttempts: 0,
-  disableOfflineQueue: true,
-});
-
-await withTimeout(handle.connect(), "connect");
-ok(
-  `using createRedisHandle (${requireTls ? "TLS" : "plaintext-local"} + user ${expectedUser} + connect≤${CONNECT_TIMEOUT_MS}ms)`,
-);
-
-const client = handle.client;
+let handle = null;
 const created = [];
 
 try {
+  const url = process.env.REDIS_REALTIME_URL ?? "";
+  if (!url) {
+    throw new Error("REDIS_REALTIME_URL is required. Do not commit it.");
+  }
+
+  const allowPlain = process.env.REDIS_SMOKE_ALLOW_PLAINTEXT === "1";
+  const schemeOk =
+    url.startsWith("rediss://") || (allowPlain && url.startsWith("redis://"));
+  if (!schemeOk) {
+    throw new Error(
+      allowPlain
+        ? "REDIS_REALTIME_URL must use redis:// or rediss://."
+        : "REDIS_REALTIME_URL must use rediss:// (TLS). Set REDIS_SMOKE_ALLOW_PLAINTEXT=1 only for disposable local Redis.",
+    );
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("REDIS_REALTIME_URL is not a valid URL.");
+  }
+
+  const expectedUser = process.env.REDIS_SMOKE_EXPECT_USER || EXPECTED_USER;
+  if (parsed.username !== expectedUser) {
+    throw new Error(`ACL username mismatch: expected ${expectedUser}.`);
+  }
+
+  if (!allowPlain && parsed.protocol !== "rediss:") {
+    throw new Error("TLS required (rediss://) for non-local smoke.");
+  }
+
+  const requireTls = !allowPlain;
+  const root = dirname(fileURLToPath(import.meta.url));
+  const distClient = join(root, "../dist/redis/client.js");
+  if (!existsSync(distClient)) {
+    throw new Error(
+      "dist/redis/client.js missing — run npm run build before creating the API ticket.",
+    );
+  }
+
+  let ticketKey = process.env.REDIS_TICKET_KEY ?? "";
+  const handoff = process.env.REDIS_TICKET_PAYLOAD_FILE ?? "";
+  if (!ticketKey && handoff && existsSync(handoff)) {
+    const parsedHandoff = JSON.parse(readFileSync(handoff, "utf8"));
+    ticketKey = parsedHandoff.key;
+  }
+  if (!ticketKey) {
+    fail(
+      "ticket handoff",
+      "set REDIS_TICKET_KEY or REDIS_TICKET_PAYLOAD_FILE from API smoke (after npm run build)",
+    );
+  }
+  assertTicketKey(ticketKey);
+
+  const runId = randomBytes(8).toString("hex");
+  const smokePlayerId = randomInt(2_100_000_000, 2_147_000_000);
+  const prefix = `battle-arena:ws-registry:cp05-${runId}:`;
+  const connId = `c-${runId}`;
+  const presencePrefix = `battle-arena:presence:cp05:${runId}:`;
+  const presenceOnline = `${presencePrefix}online`;
+  const presenceConns = `${presencePrefix}conns`;
+  const presenceExpiry = `${presencePrefix}expiry`;
+  const foreignLaravelKey = `battle-arena:laravel:cp05:${runId}:foreign`;
+
+  console.log(
+    `CP-05 Node Redis smoke run_id=${runId} player_id=${smokePlayerId} target=${targetSummary(url)}`,
+  );
+
+  const mod = await import(pathToFileURL(distClient).href);
+  handle = mod.createRedisHandle({
+    url,
+    requireTls,
+    connectTimeoutMs: CONNECT_TIMEOUT_MS,
+    maxReconnectAttempts: 0,
+    disableOfflineQueue: true,
+  });
+
+  await withTimeout(handle.connect(), "connect");
+  ok(
+    `using createRedisHandle (${requireTls ? "TLS" : "plaintext-local"} + user ${expectedUser} + connect≤${CONNECT_TIMEOUT_MS}ms)`,
+  );
+
+  const client = handle.client;
+
   const pong = await withTimeout(client.ping(), "ping");
   if (pong !== "PONG") fail("PING", String(pong));
   ok("PING");
-
-  if (!ticketKey) {
-    fail("ticket handoff", "set REDIS_TICKET_KEY or REDIS_TICKET_PAYLOAD_FILE from API smoke (after npm run build)");
-  }
 
   const first = await withTimeout(client.getDel(ticketKey), "getdel-1");
   if (first == null) fail("GETDEL ticket first redeem", "nil");
@@ -321,13 +332,10 @@ try {
     );
   }
 
-  // Key-pattern denial with an otherwise permitted command (GETDEL).
   await expectNoperm(
     () => client.getDel(foreignLaravelKey),
     "GETDEL foreign laravel key denied (key ACL)",
   );
-
-  // Command-level denial (HGET not granted).
   await expectNoperm(
     () => client.hGet(`${prefix}conn:${connId}`, "player_id"),
     "HGET command denied",
@@ -342,12 +350,20 @@ try {
   console.error(sanitize(e instanceof Error ? e.message : e));
   process.exitCode = 1;
 } finally {
-  for (const key of created) {
+  if (handle?.client) {
+    for (const key of created) {
+      try {
+        await withTimeout(handle.client.del(key), `cleanup-del:${key.slice(-24)}`);
+      } catch {
+        // best-effort
+      }
+    }
+  }
+  if (handle) {
     try {
-      await client.del(key);
+      await withTimeout(handle.destroy(), "destroy");
     } catch {
       // best-effort
     }
   }
-  await handle.destroy();
 }

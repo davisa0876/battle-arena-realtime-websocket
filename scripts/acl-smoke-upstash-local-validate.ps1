@@ -26,7 +26,7 @@ function Remove-SmokeUsers {
   try { Invoke-RedisCli ACL DELUSER $UserApi | Out-Null } catch {}
   try { Invoke-RedisCli ACL DELUSER $UserRt | Out-Null } catch {}
   if (Test-Path $HandoffHost) { Remove-Item $HandoffHost -Force -ErrorAction SilentlyContinue }
-  try { & docker exec $ContainerApi rm -f $HandoffContainer $ScriptInContainer 2>$null | Out-Null } catch {}
+  try { & docker exec $ContainerApi rm -f $HandoffContainer $ScriptInContainer /tmp/ba-cp05-redis-api.url 2>$null | Out-Null } catch {}
 }
 
 Remove-SmokeUsers
@@ -68,25 +68,60 @@ try {
   if ($keys -notmatch "(?i)noperm") { throw "expected KEYS NOPERM locally" }
   Write-Host "OK  FLUSHDB/KEYS denied for API user (local only)"
 
-  # API Lambda rootfs is read-only for docker cp; stream UTF-8 (no BOM) into /tmp.
+  # Stream smoke script + Redis URL file via Process stdin (not on docker argv — same as live runner).
+  # powershell -File defaults Console.InputEncoding to UTF-8 *with* BOM; Process.StandardInput
+  # inherits that and prepends EF BB BF, breaking PHP declare(strict_types=1).
+  function Write-ContainerBytes([string]$DestPath, [byte[]]$Bytes) {
+    $prevIn = [Console]::InputEncoding
+    try {
+      [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = "docker"
+      $psi.Arguments = "exec -i $ContainerApi sh -c `"cat > '$DestPath'`""
+      $psi.UseShellExecute = $false
+      $psi.RedirectStandardInput = $true
+      $psi.RedirectStandardOutput = $true
+      $psi.RedirectStandardError = $true
+      $psi.CreateNoWindow = $true
+      $proc = New-Object System.Diagnostics.Process
+      $proc.StartInfo = $psi
+      [void]$proc.Start()
+      $proc.StandardInput.BaseStream.Write($Bytes, 0, $Bytes.Length)
+      $proc.StandardInput.BaseStream.Flush()
+      $proc.StandardInput.Close()
+      [void]$proc.StandardOutput.ReadToEnd()
+      [void]$proc.StandardError.ReadToEnd()
+      $proc.WaitForExit()
+      if ($proc.ExitCode -ne 0) { throw "failed to write container file (exit $($proc.ExitCode))" }
+    }
+    finally {
+      [Console]::InputEncoding = $prevIn
+    }
+  }
+
   $smokePath = Join-Path $RootApi "scripts\acl-smoke-upstash.php"
-  $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($smokePath))
-  & docker exec -i $ContainerApi sh -c "echo $b64 | base64 -d > $ScriptInContainer"
-  if ($LASTEXITCODE -ne 0) { throw "stream API smoke into container failed" }
+  Write-ContainerBytes $ScriptInContainer ([IO.File]::ReadAllBytes($smokePath))
+  & docker exec $ContainerApi test -f $ScriptInContainer
+  if ($LASTEXITCODE -ne 0) { throw "smoke script missing in container after stdin pipe" }
 
-  # From inside the API container, Redis hostname is "redis".
   $apiUrl = "redis://${UserApi}:${PassApi}@redis:6379"
+  $UrlFileInContainer = "/tmp/ba-cp05-redis-api.url"
+  Write-ContainerBytes $UrlFileInContainer ([Text.Encoding]::UTF8.GetBytes($apiUrl + "`n"))
+  $apiUrl = $null
+  & docker exec $ContainerApi test -f $UrlFileInContainer
+  if ($LASTEXITCODE -ne 0) { throw "URL file missing in container after stdin pipe" }
 
-  Write-Host "== API Predis smoke (in api container) =="
+  Write-Host "== API Predis smoke (in api container via REDIS_API_URL_FILE) =="
   & docker exec `
     -e "REDIS_SMOKE_ALLOW_PLAINTEXT=1" `
     -e "REDIS_SMOKE_PRESENCE_ISOLATED=1" `
     -e "REDIS_SMOKE_EXPECT_USER=$UserApi" `
     -e "REDIS_SMOKE_AUTOLOAD=/var/task/vendor/autoload.php" `
-    -e "REDIS_API_URL=$apiUrl" `
+    -e "REDIS_API_URL_FILE=$UrlFileInContainer" `
     -e "REDIS_TICKET_PAYLOAD_FILE=$HandoffContainer" `
     $ContainerApi php $ScriptInContainer
   if ($LASTEXITCODE -ne 0) { throw "API smoke failed" }
+  & docker exec $ContainerApi rm -f $UrlFileInContainer 2>$null | Out-Null
 
   $handoffJson = & docker exec $ContainerApi cat $HandoffContainer
   if (-not $handoffJson) { throw "handoff file missing" }
