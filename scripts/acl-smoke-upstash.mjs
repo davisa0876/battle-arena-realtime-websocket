@@ -1,27 +1,25 @@
 #!/usr/bin/env node
 /**
- * CP-05 Upstash ACL smoke — Node Redis (application client) side.
+ * CP-05 Redis ACL smoke — Node Redis (application createRedisHandle).
  *
- * Prefer `npm run build` then this script so createRedisHandle is used.
- * Falls back to the `redis` package directly if dist/ is missing.
- * Does NOT read Parameter Store, write secrets, or run FLUSHDB/FLUSHALL.
+ * Production (default): rediss:// + username battle_arena_realtime; requires dist/.
+ * Local disposable: redis:// with REDIS_SMOKE_ALLOW_PLAINTEXT=1.
  *
- * Owner supplies (PowerShell, session-only):
- *   $env:REDIS_REALTIME_URL = 'rediss://battle_arena_realtime:<token>@<host>:<port>'
- *   $env:REDIS_TICKET_KEY   = 'battle-arena:ws-ticket:cp05-…'   # from API smoke
- *   node scripts/acl-smoke-upstash.mjs
- *
- * Optional: REDIS_SMOKE_ID, REDIS_TICKET_PAYLOAD_FILE (JSON from API smoke).
- *
- * Exit 0 on pass. Never prints tokens or full URLs.
+ * Never runs FLUSHDB/FLUSHALL/KEYS. Never touches shared presence keys
+ * (battle-arena:presence:online|conns|expiry). Presence Lua is exercised only
+ * against isolated battle-arena:presence:cp05:{runId}:* when
+ * REDIS_SMOKE_PRESENCE_ISOLATED=1 (local harness ACL).
  */
 
-import { createClient } from "redis";
 import { readFileSync, existsSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+const EXPECTED_USER = "battle_arena_realtime";
+const CONNECT_TIMEOUT_MS = 5_000;
+const COMMAND_TIMEOUT_MS = 5_000;
 
 const CONNECT_SCRIPT = `
 local stale = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[2])
@@ -82,7 +80,15 @@ redis.call("ZREMRANGEBYSCORE", KEYS[2], "-inf", now)
 return 1
 `;
 
-function redactUrl(url) {
+function sanitize(message) {
+  let s = String(message ?? "");
+  s = s.replace(/rediss?:\/\/[^\s'"]+/gi, "[redacted-url]");
+  s = s.replace(/(password|passwd|token|auth)\s*[:=]\s*\S+/gi, "$1=[redacted]");
+  s = s.replace(/[A-Za-z0-9_-]{20,}@/g, "[redacted]@");
+  return s;
+}
+
+function targetSummary(url) {
   try {
     const u = new URL(url);
     return `${u.protocol}//${u.username || "(none)"}@${u.hostname}${u.port ? `:${u.port}` : ""}`;
@@ -96,7 +102,7 @@ function ok(label) {
 }
 
 function fail(label, detail) {
-  throw new Error(`FAIL: ${label}${detail ? ` — ${detail}` : ""}`);
+  throw new Error(`FAIL: ${label}${detail ? ` — ${sanitize(detail)}` : ""}`);
 }
 
 async function expectNoperm(fn, label) {
@@ -105,111 +111,128 @@ async function expectNoperm(fn, label) {
     fail(label, "expected NOPERM");
   } catch (e) {
     if (e instanceof Error && e.message.startsWith("FAIL:")) throw e;
-    const msg = String(e?.message ?? e).toLowerCase();
+    const msg = sanitize(e?.message ?? e).toLowerCase();
     if (msg.includes("noperm") || msg.includes("noper") || msg.includes("permission")) {
       ok(`${label} (denied)`);
       return;
     }
-    fail(label, `unexpected error: ${e?.message ?? e}`);
+    fail(label, `unexpected error: ${sanitize(e?.message ?? e)}`);
+  }
+}
+
+async function withTimeout(promise, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`timeout after ${COMMAND_TIMEOUT_MS}ms: ${label}`)),
+          COMMAND_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 const url = process.env.REDIS_REALTIME_URL ?? "";
 if (!url) {
+  console.error("REDIS_REALTIME_URL is required. Do not commit it.");
+  process.exit(2);
+}
+
+const allowPlain = process.env.REDIS_SMOKE_ALLOW_PLAINTEXT === "1";
+const schemeOk =
+  url.startsWith("rediss://") || (allowPlain && url.startsWith("redis://"));
+if (!schemeOk) {
   console.error(
-    "REDIS_REALTIME_URL is required (rediss://battle_arena_realtime:…@host:port). Do not commit it.",
+    allowPlain
+      ? "REDIS_REALTIME_URL must use redis:// or rediss://."
+      : "REDIS_REALTIME_URL must use rediss:// (TLS). Set REDIS_SMOKE_ALLOW_PLAINTEXT=1 only for disposable local Redis.",
   );
   process.exit(2);
 }
-if (!url.startsWith("rediss://")) {
-  console.error("REDIS_REALTIME_URL must use rediss:// (TLS).");
+
+let parsed;
+try {
+  parsed = new URL(url);
+} catch {
+  console.error("REDIS_REALTIME_URL is not a valid URL.");
+  process.exit(2);
+}
+
+const expectedUser = process.env.REDIS_SMOKE_EXPECT_USER || EXPECTED_USER;
+if (parsed.username !== expectedUser) {
+  console.error(`ACL username mismatch: expected ${expectedUser}.`);
+  process.exit(2);
+}
+
+if (!allowPlain && parsed.protocol !== "rediss:") {
+  console.error("TLS required (rediss://) for non-local smoke.");
+  process.exit(2);
+}
+
+const requireTls = !allowPlain;
+const root = dirname(fileURLToPath(import.meta.url));
+const distClient = join(root, "../dist/redis/client.js");
+if (!existsSync(distClient)) {
+  console.error("dist/redis/client.js missing — run npm run build before creating the API ticket.");
   process.exit(2);
 }
 
 let ticketKey = process.env.REDIS_TICKET_KEY ?? "";
 const handoff = process.env.REDIS_TICKET_PAYLOAD_FILE ?? "";
 if (!ticketKey && handoff && existsSync(handoff)) {
-  const parsed = JSON.parse(readFileSync(handoff, "utf8"));
-  ticketKey = parsed.key;
+  const parsedHandoff = JSON.parse(readFileSync(handoff, "utf8"));
+  ticketKey = parsedHandoff.key;
 }
 
-const runId = process.env.REDIS_SMOKE_ID ?? randomBytes(6).toString("hex");
-const smokePlayerId = 900001;
+const runId = randomBytes(8).toString("hex");
+const smokePlayerId = randomInt(2_100_000_000, 2_147_000_000);
 const prefix = `battle-arena:ws-registry:cp05-${runId}:`;
 const connId = `c-${runId}`;
-const online = "battle-arena:presence:online";
-const conns = "battle-arena:presence:conns";
-const expiry = "battle-arena:presence:expiry";
+const presencePrefix = `battle-arena:presence:cp05:${runId}:`;
+const presenceOnline = `${presencePrefix}online`;
+const presenceConns = `${presencePrefix}conns`;
+const presenceExpiry = `${presencePrefix}expiry`;
+const foreignLaravelKey = `battle-arena:laravel:cp05:${runId}:foreign`;
 
-console.log(`CP-05 Node Redis smoke run_id=${runId} target=${redactUrl(url)}`);
+console.log(
+  `CP-05 Node Redis smoke run_id=${runId} player_id=${smokePlayerId} target=${targetSummary(url)}`,
+);
 
-const root = dirname(fileURLToPath(import.meta.url));
-const distClient = join(root, "../dist/redis/client.js");
+const mod = await import(pathToFileURL(distClient).href);
+const handle = mod.createRedisHandle({
+  url,
+  requireTls,
+  connectTimeoutMs: CONNECT_TIMEOUT_MS,
+  maxReconnectAttempts: 0,
+  disableOfflineQueue: true,
+});
 
-async function openClient() {
-  if (existsSync(distClient)) {
-    const mod = await import(pathToFileURL(distClient).href);
-    const handle = mod.createRedisHandle({
-      url,
-      requireTls: true,
-      connectTimeoutMs: 5_000,
-      maxReconnectAttempts: 0,
-      disableOfflineQueue: true,
-    });
-    await handle.connect();
-    ok("using application createRedisHandle");
-    return {
-      client: handle.client,
-      async close() {
-        await handle.destroy();
-      },
-    };
-  }
-  console.log("WARN dist/ missing — using redis createClient (run npm run build for app client)");
-  const client = createClient({
-    url,
-    socket: { connectTimeout: 5_000 },
-    disableOfflineQueue: true,
-  });
-  await client.connect();
-  return {
-    client,
-    async close() {
-      try {
-        await client.quit();
-      } catch {
-        await client.disconnect();
-      }
-    },
-  };
-}
+await withTimeout(handle.connect(), "connect");
+ok(
+  `using createRedisHandle (${requireTls ? "TLS" : "plaintext-local"} + user ${expectedUser} + connect≤${CONNECT_TIMEOUT_MS}ms)`,
+);
 
-const { client, close } = await openClient();
+const client = handle.client;
 const created = [];
 
-async function cleanupPresenceField() {
-  try {
-    await client.hDel(conns, String(smokePlayerId));
-    await client.sRem(online, String(smokePlayerId));
-    await client.zRem(expiry, String(smokePlayerId));
-  } catch {
-    // ignore
-  }
-}
-
 try {
-  const pong = await client.ping();
-  if (pong !== "PONG") fail("TLS + AUTH + PING", String(pong));
-  ok("TLS + username AUTH + PING");
+  const pong = await withTimeout(client.ping(), "ping");
+  if (pong !== "PONG") fail("PING", String(pong));
+  ok("PING");
 
   if (!ticketKey) {
-    fail("ticket handoff", "set REDIS_TICKET_KEY or REDIS_TICKET_PAYLOAD_FILE from API smoke");
+    fail("ticket handoff", "set REDIS_TICKET_KEY or REDIS_TICKET_PAYLOAD_FILE from API smoke (after npm run build)");
   }
 
-  const first = await client.getDel(ticketKey);
+  const first = await withTimeout(client.getDel(ticketKey), "getdel-1");
   if (first == null) fail("GETDEL ticket first redeem", "nil");
-  ok("GETDEL ticket (Laravel Predis → realtime)");
-  const second = await client.getDel(ticketKey);
+  ok("GETDEL ticket (Predis → realtime)");
+  const second = await withTimeout(client.getDel(ticketKey), "getdel-2");
   if (second != null) fail("GETDEL ticket second redeem", "expected nil");
   ok("GETDEL ticket second redeem → nil");
 
@@ -221,70 +244,102 @@ try {
   const kIp = `${prefix}idx:ip:127.0.0.1`;
   created.push(kConn, kAll, kUser, kIp);
 
-  const reg = await client.eval(TRY_REGISTER, {
-    keys: [kConn, kAll, kUser, kIp],
-    arguments: [
-      connId,
-      String(smokePlayerId),
-      "127.0.0.1",
-      String(now),
-      String(exp),
-      "60",
-      "10",
-      "5",
-      "5",
-      String(now),
-    ],
-  });
+  const reg = await withTimeout(
+    client.eval(TRY_REGISTER, {
+      keys: [kConn, kAll, kUser, kIp],
+      arguments: [
+        connId,
+        String(smokePlayerId),
+        "127.0.0.1",
+        String(now),
+        String(exp),
+        "60",
+        "10",
+        "5",
+        "5",
+        String(now),
+      ],
+    }),
+    "tryRegister",
+  );
   if (Number(reg) !== 1) fail("EVAL tryRegister", String(reg));
-  ok("EVAL tryRegister (isolated cp05 keys)");
+  ok("EVAL tryRegister (isolated cp05 registry keys)");
 
   const kConn2 = `${prefix}conn:${connId}-m`;
   created.push(kConn2);
-  await client
-    .multi()
-    .hSet(kConn2, { player_id: String(smokePlayerId), source_ip: "127.0.0.1", connected_at: String(now) })
-    .expire(kConn2, 60)
-    .zAdd(kAll, { score: exp, value: `${connId}-m` })
-    .expire(kAll, 60)
-    .exec();
-  const zc = await client.zCount(kAll, String(now), "+inf");
+  await withTimeout(
+    client
+      .multi()
+      .hSet(kConn2, {
+        player_id: String(smokePlayerId),
+        source_ip: "127.0.0.1",
+        connected_at: String(now),
+      })
+      .expire(kConn2, 60)
+      .zAdd(kAll, { score: exp, value: `${connId}-m` })
+      .expire(kAll, 60)
+      .exec(),
+    "multi",
+  );
+  const zc = await withTimeout(client.zCount(kAll, String(now), "+inf"), "zcount");
   if (zc < 1) fail("MULTI/EXEC + ZCOUNT", String(zc));
-  const zr = await client.zRangeByScore(kAll, String(now), "+inf");
+  const zr = await withTimeout(client.zRangeByScore(kAll, String(now), "+inf"), "zrangebyscore");
   if (!Array.isArray(zr) || zr.length < 1) fail("ZRANGEBYSCORE", String(zr));
   ok("MULTI/EXEC + ZCOUNT + ZRANGEBYSCORE");
 
-  await client.eval(CONNECT_SCRIPT, {
-    keys: [conns, online, expiry],
-    arguments: [String(smokePlayerId), String(now), String(exp), "60"],
-  });
-  ok("presence CONNECT Lua (field 900001 only)");
-  await client.eval(DISCONNECT_SCRIPT, {
-    keys: [conns, online, expiry],
-    arguments: [String(smokePlayerId), String(now), String(exp), "60"],
-  });
-  await client.eval(DISCONNECT_SCRIPT, {
-    keys: [conns, online, expiry],
-    arguments: [String(smokePlayerId), String(now), String(exp), "60"],
-  });
-  await cleanupPresenceField();
-  ok("presence DISCONNECT Lua + field cleanup (no HGET)");
+  if (process.env.REDIS_SMOKE_PRESENCE_ISOLATED === "1") {
+    created.push(presenceOnline, presenceConns, presenceExpiry);
+    await withTimeout(
+      client.eval(CONNECT_SCRIPT, {
+        keys: [presenceConns, presenceOnline, presenceExpiry],
+        arguments: [String(smokePlayerId), String(now), String(exp), "60"],
+      }),
+      "presence-connect",
+    );
+    ok("presence CONNECT Lua (isolated cp05 keys)");
+    await withTimeout(
+      client.eval(DISCONNECT_SCRIPT, {
+        keys: [presenceConns, presenceOnline, presenceExpiry],
+        arguments: [String(smokePlayerId), String(now), String(exp), "60"],
+      }),
+      "presence-disconnect",
+    );
+    await withTimeout(
+      client.eval(DISCONNECT_SCRIPT, {
+        keys: [presenceConns, presenceOnline, presenceExpiry],
+        arguments: [String(smokePlayerId), String(now), String(exp), "60"],
+      }),
+      "presence-disconnect-2",
+    );
+    ok("presence DISCONNECT Lua (isolated; no HGET; no shared keys)");
+  } else {
+    console.log(
+      "SKIP presence Lua against shared battle-arena:presence:online|conns|expiry (live safety)",
+    );
+    console.log(
+      "LIMIT production ACL only grants those exact keys — isolated presence:* not authorized on Upstash; see REDIS_ACL_CP05.md",
+    );
+  }
 
-  await expectNoperm(() => client.sendCommand(["FLUSHDB"]), "FLUSHDB denied");
-  await expectNoperm(() => client.sendCommand(["KEYS", "*"]), "KEYS denied");
+  // Key-pattern denial with an otherwise permitted command (GETDEL).
   await expectNoperm(
-    () => client.get(`battle-arena:laravel:cp05-${runId}:x`),
-    "foreign laravel key denied",
+    () => client.getDel(foreignLaravelKey),
+    "GETDEL foreign laravel key denied (key ACL)",
   );
-  await expectNoperm(() => client.hGet(conns, String(smokePlayerId)), "HGET denied");
+
+  // Command-level denial (HGET not granted).
+  await expectNoperm(
+    () => client.hGet(`${prefix}conn:${connId}`, "player_id"),
+    "HGET command denied",
+  );
   await expectNoperm(
     () => client.publish("battle-arena:realtime:notifications:v1", "x"),
     "PUBLISH denied",
   );
 
-  console.log(`PASS Node Redis Upstash ACL smoke (${runId})`);
+  console.log(`PASS Node Redis ACL smoke (${runId})`);
 } catch (e) {
-  console.error(e instanceof Error ? e.message : e);
+  console.error(sanitize(e instanceof Error ? e.message : e));
   process.exitCode = 1;
 } finally {
   for (const key of created) {
@@ -294,6 +349,5 @@ try {
       // best-effort
     }
   }
-  await cleanupPresenceField();
-  await close();
+  await handle.destroy();
 }
